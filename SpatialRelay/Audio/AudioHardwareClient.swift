@@ -15,8 +15,12 @@ struct OutputDeviceInfo: Equatable, Sendable {
     let uid: String
     let name: String
     let sampleRate: Double
+    var airPodsMaxUSBUID: String?
+
+    var tapDeviceUID: String { airPodsMaxUSBUID ?? uid }
 
     var isLikelySpatialAudioHeadphones: Bool {
+        if airPodsMaxUSBUID != nil { return true }
         let normalized = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         return normalized.contains("airpods") ||
             normalized.contains("beats fit pro") ||
@@ -44,7 +48,11 @@ final class AudioHardwareClient {
     private let systemObject = AudioObjectID(kAudioObjectSystemObject)
 
     func spotifyProcesses() throws -> [AudioProcessInfo] {
-        let objectIDs = try processObjectIDs()
+        let objectIDs = try readObjectIDs(
+            systemObject,
+            address: propertyAddress(kAudioHardwarePropertyProcessObjectList),
+            operation: "Reading the audio process list"
+        )
         return objectIDs.compactMap { objectID in
             guard objectID != kAudioObjectUnknown else { return nil }
 
@@ -72,7 +80,7 @@ final class AudioHardwareClient {
                 pid: pid,
                 bundleIdentifier: bundleID,
                 applicationName: applicationName.isEmpty ? "Spotify" : applicationName,
-                isRunningOutput: (try? readBool(objectID, selector: kAudioProcessPropertyIsRunningOutput)) ?? false
+                isRunningOutput: (try? readUInt32(objectID, selector: kAudioProcessPropertyIsRunningOutput) != 0) ?? false
             )
         }
         .sorted {
@@ -83,22 +91,25 @@ final class AudioHardwareClient {
         }
     }
 
-    private func processObjectIDs() throws -> [AudioObjectID] {
-        var address = propertyAddress(kAudioHardwarePropertyProcessObjectList)
+    private func readObjectIDs(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        operation: String
+    ) throws -> [AudioObjectID] {
+        var address = address
         let stride = MemoryLayout<AudioObjectID>.stride
 
-        // Processes can start between the size query and read. Retry a growing
-        // list instead of failing a healthy relay when another app opens audio.
+        // Process and device lists can grow between the size query and read.
         for attempt in 0..<3 {
             var byteCount: UInt32 = 0
             try CoreAudioFailure.check(
-                AudioObjectGetPropertyDataSize(systemObject, &address, 0, nil, &byteCount),
-                operation: "Reading the audio process list size"
+                AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &byteCount),
+                operation: "\(operation) size"
             )
             guard byteCount > 0 else { return [] }
             guard Int(byteCount) % stride == 0 else {
                 throw CoreAudioFailure(
-                    operation: "Reading the audio process list",
+                    operation: operation,
                     status: kAudioHardwareBadPropertySizeError
                 )
             }
@@ -106,13 +117,13 @@ final class AudioHardwareClient {
             let allocatedByteCount = byteCount
             var objectIDs = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(byteCount) / stride)
             let status = objectIDs.withUnsafeMutableBytes { bytes in
-                AudioObjectGetPropertyData(systemObject, &address, 0, nil, &byteCount, bytes.baseAddress!)
+                AudioObjectGetPropertyData(objectID, &address, 0, nil, &byteCount, bytes.baseAddress!)
             }
             if status == kAudioHardwareBadPropertySizeError, attempt < 2 { continue }
-            try CoreAudioFailure.check(status, operation: "Reading the audio process list")
+            try CoreAudioFailure.check(status, operation: operation)
             guard byteCount <= allocatedByteCount, Int(byteCount) % stride == 0 else {
                 throw CoreAudioFailure(
-                    operation: "Reading the audio process list",
+                    operation: operation,
                     status: kAudioHardwareBadPropertySizeError
                 )
             }
@@ -120,12 +131,12 @@ final class AudioHardwareClient {
             return Array(objectIDs.prefix(Int(byteCount) / stride))
         }
         throw CoreAudioFailure(
-            operation: "Reading the audio process list",
+            operation: operation,
             status: kAudioHardwareBadPropertySizeError
         )
     }
 
-    func defaultOutputDevice() throws -> OutputDeviceInfo {
+    func defaultOutputDevice(for processes: [AudioProcessInfo]) throws -> OutputDeviceInfo {
         var address = propertyAddress(kAudioHardwarePropertyDefaultOutputDevice)
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var byteCount = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -150,8 +161,39 @@ final class AudioHardwareClient {
             id: deviceID,
             uid: try readString(deviceID, selector: kAudioDevicePropertyDeviceUID),
             name: try readString(deviceID, selector: kAudioObjectPropertyName),
-            sampleRate: sampleRate
+            sampleRate: sampleRate,
+            airPodsMaxUSBUID: try? airPodsMaxUSBUID(defaultDevice: deviceID, processes: processes)
         )
+    }
+
+    static func spotifyOutputDeviceID(
+        processes: [AudioProcessInfo],
+        devices: (AudioObjectID) throws -> [AudioDeviceID]
+    ) rethrows -> AudioDeviceID? {
+        let active = processes.filter(\.isRunningOutput)
+        let deviceIDs = Set(try (active.isEmpty ? processes : active).flatMap { try devices($0.id) })
+        return deviceIDs.count == 1 ? deviceIDs.first : nil
+    }
+
+    // macOS keeps the spatial renderer on the Bluetooth identity while Spotify
+    // plays through a hidden USB device. Tapping the Bluetooth stream yields silence.
+    private func airPodsMaxUSBUID(defaultDevice: AudioDeviceID, processes: [AudioProcessInfo]) throws -> String? {
+        let transport = try readUInt32(defaultDevice, selector: kAudioDevicePropertyTransportType)
+        guard transport == kAudioDeviceTransportTypeBluetooth else { return nil }
+
+        let device = try Self.spotifyOutputDeviceID(processes: processes) { processID in
+            try readObjectIDs(
+                processID,
+                address: propertyAddress(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput),
+                operation: "Reading Spotify output devices"
+            )
+        }
+        guard let device, device != defaultDevice, device != kAudioObjectUnknown,
+              try readUInt32(device, selector: kAudioDevicePropertyIsHidden) != 0,
+              try readUInt32(device, selector: kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeUSB,
+              try readString(device, selector: kAudioDevicePropertyModelUID).localizedCaseInsensitiveContains("AirPods Max")
+        else { return nil }
+        return try readString(device, selector: kAudioDevicePropertyDeviceUID)
     }
 
     static func spotifyTapDescription(
@@ -163,7 +205,7 @@ final class AudioHardwareClient {
         // that path produced recurring dropouts and warble on Bluetooth output.
         let description = CATapDescription(
             processes: processes.map(\.id),
-            deviceUID: outputDevice.uid,
+            deviceUID: outputDevice.tapDeviceUID,
             stream: 0
         )
         description.name = "Spatial Relay — Spotify"
@@ -264,7 +306,7 @@ final class AudioHardwareClient {
         return value
     }
 
-    private func readBool(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) throws -> Bool {
+    private func readUInt32(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) throws -> UInt32 {
         var address = propertyAddress(selector)
         var value: UInt32 = 0
         var byteCount = UInt32(MemoryLayout<UInt32>.size)
@@ -272,7 +314,7 @@ final class AudioHardwareClient {
             AudioObjectGetPropertyData(objectID, &address, 0, nil, &byteCount, &value),
             operation: "Reading an audio property"
         )
-        return value != 0
+        return value
     }
 
     private func readDouble(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) throws -> Double {

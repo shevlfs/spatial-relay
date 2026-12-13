@@ -41,9 +41,10 @@ final class AudioRelayCoordinator: @unchecked Sendable {
 
     func discover() throws -> RelayDiscovery {
         try performSync {
-            RelayDiscovery(
-                spotifyProcesses: try hardware.spotifyProcesses(),
-                outputDevice: try? hardware.defaultOutputDevice()
+            let processes = try hardware.spotifyProcesses()
+            return RelayDiscovery(
+                spotifyProcesses: processes,
+                outputDevice: try? hardware.defaultOutputDevice(for: processes)
             )
         }
     }
@@ -64,8 +65,8 @@ final class AudioRelayCoordinator: @unchecked Sendable {
         throw RelayError.unsupportedMac
         #endif
 
-        let output = try hardware.defaultOutputDevice()
         let processes = try hardware.spotifyProcesses()
+        let output = try hardware.defaultOutputDevice(for: processes)
         guard !processes.isEmpty else {
             throw RelayError.spotifyNotRunning
         }
@@ -180,7 +181,8 @@ final class AudioRelayCoordinator: @unchecked Sendable {
         }
 
         do {
-            let output = try hardware.defaultOutputDevice()
+            let processes = try hardware.spotifyProcesses()
+            let output = try hardware.defaultOutputDevice(for: processes)
             if output.id != activeOutput.id || output.uid != activeOutput.uid {
                 // The renderer is pinned to the original UID. A different
                 // default device needs a fresh tap even during spatial-mode
@@ -201,7 +203,6 @@ final class AudioRelayCoordinator: @unchecked Sendable {
                 sampleRateMismatchStartTime = nil
             }
 
-            let processes = try hardware.spotifyProcesses()
             let processIDs = Set(processes.map(\.id))
             if activeProcessIDs.isDisjoint(with: processIDs) {
                 return RelayError.captureFailed("Spotify replaced its audio process")
@@ -213,6 +214,9 @@ final class AudioRelayCoordinator: @unchecked Sendable {
             }
 
             if !runningOutputIDs.isEmpty, let capture {
+                if output.tapDeviceUID != activeOutput.tapDeviceUID {
+                    return RelayError.captureFailed("Spotify's output connection changed. Start the relay again")
+                }
                 let capturedFrameCount = capture.capturedFrameCount
                 if isWithinOutputGrace {
                     // A spatial-output transition can briefly suspend the HAL

@@ -34,7 +34,7 @@ To build locally:
 
 ## Use
 
-1. Connect your AirPods and select them as the Mac's output.
+1. Connect your AirPods and select them as the Mac's output. For AirPods Max over USB-C, [keep Bluetooth on for Spatial Audio](https://support.apple.com/en-us/108364).
 2. Start playback in Spotify.
 3. Open Spatial Relay from its waveform icon in the menu bar.
 4. Click **Start relay**.
@@ -47,7 +47,7 @@ Stop the relay before intentionally changing output devices. If the output devic
 
 The relay accepts stereo, native-endian 32-bit floating-point PCM from Core Audio and submits Float32 PCM at the output device's nominal sample rate. It does not add lossy encoding, sample-rate conversion, normalization, EQ, or gain changes. Spotify's own source quality and normalization settings still apply.
 
-Capture uses a device-stream process tap for the selected output. This keeps the tap tied to the output stream's format and clock; using a mixdown tap caused recurring glitches on Bluetooth headphones even when both reported the same nominal sample rate.
+Capture uses a device-stream process tap to follow the output stream's format and clock. With AirPods Max over USB-C, macOS can send Spotify to a hidden USB device. Spatial Relay captures that stream and plays it through the selected AirPods output so the Spatial Audio controls remain available.
 
 Audio remains in a bounded in-memory buffer. It is not written to disk, sent over the network, or collected as telemetry. Spotify's original output is muted only while the process tap is active. Normal stop, quit, and failure paths restore direct output.
 

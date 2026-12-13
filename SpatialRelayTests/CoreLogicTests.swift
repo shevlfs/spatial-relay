@@ -49,23 +49,23 @@ final class CoreLogicTests: XCTestCase {
         )
     }
 
+    private let player = AudioProcessInfo(
+        id: 101,
+        pid: 201,
+        bundleIdentifier: "com.spotify.client",
+        applicationName: "Spotify",
+        isRunningOutput: true
+    )
+    private let helper = AudioProcessInfo(
+        id: 102,
+        pid: 202,
+        bundleIdentifier: "com.spotify.client.helper",
+        applicationName: "Spotify Helper (Renderer)",
+        isRunningOutput: false
+    )
+
     func testSpotifyTapUsesSelectedDeviceStreamWithoutMixdown() {
-        let processes = [
-            AudioProcessInfo(
-                id: 101,
-                pid: 201,
-                bundleIdentifier: "com.spotify.client",
-                applicationName: "Spotify",
-                isRunningOutput: true
-            ),
-            AudioProcessInfo(
-                id: 102,
-                pid: 202,
-                bundleIdentifier: "com.spotify.client.helper",
-                applicationName: "Spotify Helper (Renderer)",
-                isRunningOutput: false
-            )
-        ]
+        let processes = [player, helper]
         let output = OutputDeviceInfo(
             id: 301,
             uid: "selected-airpods-output",
@@ -90,6 +90,37 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(description.isExclusive, "Only the supplied Spotify processes should be tapped")
         XCTAssertTrue(description.isPrivate)
         XCTAssertEqual(description.muteBehavior, .mutedWhenTapped)
+    }
+
+    func testAirPodsMaxUSBTapKeepsSpatialPlaybackOnDefaultOutput() {
+        let usbUID = "AppleUSBAudioEngine:Apple Inc.:AirPods Max USB Audio:TEST:4"
+        let output = OutputDeviceInfo(
+            id: 301,
+            uid: "headphones:output",
+            name: "My headphones",
+            sampleRate: 48_000,
+            airPodsMaxUSBUID: usbUID
+        )
+
+        let tap = AudioHardwareClient.spotifyTapDescription(processes: [player], outputDevice: output)
+
+        XCTAssertEqual(tap.deviceUID, usbUID)
+        XCTAssertEqual(output.uid, "headphones:output")
+        XCTAssertTrue(output.isLikelySpatialAudioHeadphones)
+        XCTAssertEqual(tap.stream, 0)
+        XCTAssertFalse(tap.isMixdown)
+        XCTAssertEqual(tap.processes, [player.id])
+        XCTAssertEqual(tap.muteBehavior, .mutedWhenTapped)
+    }
+
+    func testSpotifyOutputSelectionIgnoresIdleHelpersAndRejectsAmbiguousDevices() {
+        let selected = AudioHardwareClient.spotifyOutputDeviceID(processes: [helper, player]) { id in
+            id == player.id ? [302] : [301]
+        }
+        XCTAssertEqual(selected, 302)
+        XCTAssertNil(AudioHardwareClient.spotifyOutputDeviceID(processes: [player]) { _ in [301, 302] })
+        XCTAssertNil(AudioHardwareClient.spotifyOutputDeviceID(processes: [player]) { _ in [] })
+        XCTAssertEqual(AudioHardwareClient.spotifyOutputDeviceID(processes: [helper]) { _ in [302] }, 302)
     }
 
     func testAirPodsOutputDetectionIsCaseInsensitive() {
